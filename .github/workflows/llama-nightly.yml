@@ -34,6 +34,8 @@ env:
   WORK_DIR: /workdir
   UPSTREAM: ggml-org/llama.cpp
   KEEP_RELEASES: 7
+  # Must match the CUDA container tag below and the libcublas installed on the Debian host
+  CUDA_VER: "13.4"
 
 jobs:
   check:
@@ -49,13 +51,18 @@ jobs:
           REF: ${{ inputs.ref || 'master' }}
           FORCE: ${{ inputs.force || false }}
         run: |
-          SHA=$(git ls-remote "${LLAMACPP_GIT}" master | head -n1 | cut -f1)
+          # Resolve the requested branch/tag; fall back to treating REF as a commit SHA
+          SHA=$(git ls-remote "${LLAMACPP_GIT}" "$REF" | head -n1 | cut -f1)
           [ -z "$SHA" ] && SHA="$REF"
           SHORT=${SHA:0:9}
           echo "sha=$SHA"     >> "$GITHUB_OUTPUT"
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
-          if [ "$FORCE" != "true" ] && gh release view "nightly-$SHORT" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "nightly-$SHORT  exist, skip"
+          # Skip only when the release already has BOTH platform packages,
+          # so a release where one platform failed gets rebuilt next time.
+          N=$(gh release view "nightly-$SHORT" -R "$GITHUB_REPOSITORY" --json assets \
+                --jq '[.assets[].name | select(test("^llama-(linux-cuda|macos-metal).*\\.tar\\.gz$"))] | length' 2>/dev/null || echo 0)
+          if [ "$FORCE" != "true" ] && [ "${N:-0}" -ge 2 ]; then
+            echo "nightly-$SHORT already has $N packages, skip"
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true"  >> "$GITHUB_OUTPUT"
@@ -69,6 +76,7 @@ jobs:
     # therefore, programs compiled on Ubuntu 24.04 can run directly on Debian 13.
     # The CUDA version must not exceed the version supported by the installed driver
     # (e.g., driver 615 supports up to CUDA 13.4, as shown by `nvidia-smi`).
+    # Keep this tag in sync with env.CUDA_VER (env is not usable in `container:`)
     container: nvidia/cuda:13.4.1-devel-ubuntu24.04
     timeout-minutes: 300
     env:
@@ -135,16 +143,17 @@ jobs:
           ccache -s
           grep -q "UI: embedded" build.log || { echo "::error::Web UI not included"; exit 1; }
 
-      - name: Bundle CUDA runtime + pack
+      - name: Pack (CUDA runtime / cuBLAS NOT bundled; use the host's libcublas-${{ env.CUDA_VER }})
         run: |
           cp LICENSE build/bin/
           git rev-parse HEAD > build/bin/COMMIT
-          tar -czf llama-linux-cuda13.4-sm86-${{ needs.check.outputs.short }}.tar.gz -C build/bin .
+          echo "$CUDA_VER" > build/bin/CUDA_VERSION
+          tar -czf llama-linux-cuda${CUDA_VER}-sm86-${{ needs.check.outputs.short }}.tar.gz -C build/bin .
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-cuda
-          path: llama-linux-cuda13.4-sm86-*.tar.gz
+          path: llama-linux-cuda*-sm86-*.tar.gz
           retention-days: 3
 
   macos-metal:
@@ -203,12 +212,29 @@ jobs:
           if otool -L build/bin/* 2>/dev/null | grep -E "/opt/homebrew|/usr/local/(opt|Cellar)"; then
             echo "::error::The product depends on Homebrew libraries and may not run on your local machine."; exit 1
           fi
+      - name: Ad-hoc sign all Mach-O files
+        run: |
+          set -euo pipefail
+          cd build/bin
+          for f in *; do
+            [ -f "$f" ] || continue
+            if file -b "$f" | grep -q '^Mach-O'; then
+              codesign --force --sign - --timestamp=none "$f"
+            fi
+          done
+          for f in *; do
+            [ -f "$f" ] || continue
+            if file -b "$f" | grep -q '^Mach-O'; then
+              codesign --verify --strict "$f"
+            fi
+          done
+          codesign -dv llama-server 2>&1 | grep -E 'Signature|Identifier'
 
       - name: Pack
         run: |
           cp LICENSE build/bin/
           git rev-parse HEAD > build/bin/COMMIT
-          tar -czf llama-macos-metal-arm64-${{ needs.check.outputs.short }}.tar.gz -C build/bin .
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf llama-macos-metal-arm64-${{ needs.check.outputs.short }}.tar.gz -C build/bin .
 
       - uses: actions/upload-artifact@v4
         with:
