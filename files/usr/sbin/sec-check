@@ -1,0 +1,46 @@
+#!/bin/sh
+# sec-check：Quickly check whether the optical modem's protection / IPv6 hardening measures are still in effect.
+# Read-only; no configurations are modified.
+
+ok()   { printf '  [OK]   %s\n' "$*"; }
+warn() { printf '  [WARN] %s\n' "$*"; }
+hdr()  { printf '\n== %s ==\n' "$*"; }
+
+hdr "防火墙"
+fw4 check >/dev/null 2>&1 && ok "fw4 配置检查通过" || warn "fw4 check 失败，防火墙可能没有加载！"
+nft list table inet fw4 >/dev/null 2>&1 && ok "fw4 规则表已加载" || warn "fw4 规则表不存在！"
+for k in input forward; do
+	v=$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n1)
+	v=$(uci -q get "firewall.$v.$k")
+	[ "$v" = REJECT ] || [ "$v" = DROP ] && ok "wan $k=$v" || warn "wan $k=$v"
+done
+uci show firewall | grep -q "\.masq6='1'" && ok "masq6 已开启（NAT6）" || warn "masq6 未开启"
+
+hdr "从 wan 放行到内网、且不是 ICMP 的规则（应为空）"
+uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.src='wan'$/\1/p" | while read -r s; do
+	d=$(uci -q get "firewall.$s.dest"); p=$(uci -q get "firewall.$s.proto")
+	e=$(uci -q get "firewall.$s.enabled"); t=$(uci -q get "firewall.$s.target")
+	[ -z "$d" ] && continue; [ "$e" = 0 ] && continue; [ "$t" = ACCEPT ] || continue
+	case "$p" in icmp|icmpv6) continue ;; esac
+	warn "$(uci -q get "firewall.$s.name") dest=$d proto=$p"
+done
+r=$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)=redirect$/\1/p" | while read -r s; do
+	[ "$(uci -q get "firewall.$s.src")" = wan ] && [ "$(uci -q get "firewall.$s.enabled")" != 0 ] && uci -q get "firewall.$s.name"
+done)
+[ -n "$r" ] && warn "存在 src=wan 的端口转发：$r" || ok "没有 src=wan 的端口转发"
+pgrep miniupnpd >/dev/null && warn "UPnP（miniupnpd）正在运行" || ok "UPnP 未运行"
+
+hdr "IPv6"
+ip -6 addr show dev br-lan scope global 2>/dev/null | grep -q 'inet6 2' &&
+	warn "br-lan 上有公网 IPv6（NAT6 未生效？）" || ok "br-lan 只有 ULA"
+ip -6 route show default | grep -q '^default dev pppoe-wan' &&
+	ok "NAT6 默认路由存在" || warn "缺少 'default dev pppoe-wan'（检查 90-nat6-route）"
+ip -6 route show default | sed 's/^/         /'
+
+hdr "MSS 调整计数"
+nft list chain inet fw4 mss_fix 2>/dev/null | grep -o 'counter packets [0-9]* .*comment "[^"]*"' | sed 's/^/         /' ||
+	warn "mss_fix 链不存在"
+
+hdr "监听在全部地址上的服务（被防火墙挡住，但最好只对内网）"
+netstat -tulpn 2>/dev/null | awk 'NR>2 && ($4 ~ /^0\.0\.0\.0:/ || $4 ~ /^:::/) {print "         " $1, $4, $NF}'
+echo

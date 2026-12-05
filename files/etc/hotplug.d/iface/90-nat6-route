@@ -1,0 +1,16 @@
+#!/bin/sh
+# NAT6: After a successful PPPoE dial-up, add an IPv6 default route (without a `from` clause)
+# to accommodate traffic originating from ULA addresses within the internal network.
+# The default route associated with `wan_6` includes a source address restriction (`from 2409:…`),
+# which prevents ULA source addresses from matching.
+# Takes effect only when `pppoe-wan` exists and `masq6` is enabled in the firewall.
+
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in wan|wan_6) ;; *) exit 0 ;; esac
+[ -d /sys/class/net/pppoe-wan ] || exit 0
+uci show firewall | grep -q "\.masq6='1'" || exit 0
+
+sleep 3
+ip -6 route replace default dev pppoe-wan metric 2048 2>/dev/null &&
+	logger -t nat6 "default route via pppoe-wan ($INTERFACE)"
+exit 0

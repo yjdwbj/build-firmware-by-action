@@ -1,0 +1,91 @@
+#!/bin/sh
+# 95-security-hardening
+#
+# Protection for the optical modem (ISP-provided ONT) + IPv6 hardening.
+# Executed once upon the first boot following the flashing of new firmware; it can be run multiple times (idempotent)
+# and is automatically deleted after successful execution.
+#
+# - Firewall-related hardening: to be implemented on all devices.
+# - NAT6 / MTU / IPv6 retrieval method: Only executed when the local machine is dialing up via PPPoE (network.wan.proto=pppoe).
+#   Devices connected upstream—such as APs or DHCP servers—will be automatically skipped.
+
+BIND_UHTTPD_LAN=1   # 1 = LuCI listens only on LAN addresses (set to 0 before changing the LAN subnet)
+NAT6=1              # Use only ULA addresses + NAT66 for the LAN.
+PPPOE_MTU=1492      # Determine the PPPoE link MTU by running `ping -6 -s 1444`.
+
+# Find an anonymous section by name (without relying on an index)
+sect_by_name() {	# $1=config  $2=type  $3=name
+	uci show "$1" | sed -n "s/^$1\.\([^.]*\)\.name='$3'$/\1/p" | while read -r s; do
+		[ "$(uci -q get "$1.$s")" = "$2" ] && { echo "$s"; break; }
+	done
+}
+
+########## 1. Firewall (all devices) ##########
+
+# Disable the default IPsec rule that allows traffic from WAN to LAN
+for n in Allow-IPSec-ESP Allow-ISAKMP; do
+	s=$(sect_by_name firewall rule "$n")
+	[ -n "$s" ] && uci set "firewall.$s.enabled=0"
+done
+
+# ICMPv6 forwarding: Remove echo-request messages to prevent external devices
+# from pinging internal-network devices, while retaining the error messages essential for IPv6.
+s=$(sect_by_name firewall rule Allow-ICMPv6-Forward)
+if [ -n "$s" ]; then
+	uci -q delete "firewall.$s.icmp_type"
+	for t in destination-unreachable packet-too-big time-exceeded bad-header unknown-header-type; do
+		uci add_list "firewall.$s.icmp_type=$t"
+	done
+fi
+
+########## 2. The router's own services are accessible only from within the internal network. ##########
+
+uci -q get dropbear.@dropbear[0] >/dev/null && uci set dropbear.@dropbear[0].Interface='lan'
+
+if uci -q get dhcp.@dnsmasq[0] >/dev/null; then
+	uci -q del_list dhcp.@dnsmasq[0].notinterface='wan'
+	uci add_list dhcp.@dnsmasq[0].notinterface='wan'
+	uci set dhcp.@dnsmasq[0].rebind_protection='1'
+fi
+
+if [ "$BIND_UHTTPD_LAN" = 1 ] && uci -q get uhttpd.main >/dev/null; then
+	ip4=$(uci -q get network.lan.ipaddr | awk '{print $1}' | cut -d/ -f1)
+	ula=$(uci -q get network.globals.ula_prefix | sed -n 's#^\(fd[0-9a-f:]*\)::/.*#\1::1#p')
+	if [ -n "$ip4" ]; then
+		uci -q delete uhttpd.main.listen_http
+		uci -q delete uhttpd.main.listen_https
+		for a in "$ip4" ${ula:+"[$ula]"}; do
+			uci add_list uhttpd.main.listen_http="$a:80"
+			uci add_list uhttpd.main.listen_https="$a:443"
+		done
+	fi
+fi
+
+########## 3. The following applies only to the main router that handles the PPPoE dial-up connection. ##########
+
+if [ "$(uci -q get network.wan.proto)" = "pppoe" ]; then
+	# IPv6 is obtained via `wan_6`, which is automatically created by the dialer (ensuring reliability upon startup);
+	# `wan6` remains an empty shell and is not involved in the acquisition process.
+	uci set network.wan.ipv6='auto'
+	uci -q get network.wan6 >/dev/null && uci set network.wan6.proto='none'
+
+	# Announce an MTU value to the internal network that matches the PPPoE link.
+	uci set dhcp.lan.ra_mtu="$PPPOE_MTU"
+
+	if [ "$NAT6" = 1 ]; then
+		uci -q delete network.lan.ip6class
+		uci add_list network.lan.ip6class='local'	LANs are assigned only ULAs.
+		uci set dhcp.lan.ra_default='1'			# Advertise a default route even when only ULA is present
+		z=$(sect_by_name firewall zone wan)
+		[ -n "$z" ] && uci set "firewall.$z.masq6=1"
+	fi
+fi
+
+uci commit
+
+# These files are provided by the firmware and are no longer preserved via sysupgrade backups,
+# preventing older versions from overwriting those in the new firmware.
+[ -f /etc/sysupgrade.conf ] && sed -i -e '\#^/etc/nftables.d/#d' -e '\#90-nat6-route#d' /etc/sysupgrade.conf
+
+logger -t security-hardening "applied (pppoe=$(uci -q get network.wan.proto), nat6=$NAT6)"
+exit 0

@@ -1,0 +1,11 @@
+# TCP MSS adjustment: Ensures that TCP segments do not exceed the MTU of the PPPoE link (1492).
+# The `mtu_fix` feature built into `fw4` only handles inbound traffic and is calculated based on
+# the LAN-side MTU, rendering it ineffective; this update adds support for both directions.
+#   1432 = 1492 - 40(IPv6) - 20(TCP)    1452 = 1492 - 20(IPv4) - 20(TCP)
+
+chain mss_fix {
+	type filter hook forward priority mangle; policy accept;
+	oifname "pppoe-wan" tcp flags & (fin | syn | rst) == syn counter tcp option maxseg size set rt mtu comment "egress"
+	meta nfproto ipv6 iifname "pppoe-wan" tcp flags & (fin | syn | rst) == syn tcp option maxseg size > 1432 counter tcp option maxseg size set 1432 comment "ingress v6"
+	meta nfproto ipv4 iifname "pppoe-wan" tcp flags & (fin | syn | rst) == syn tcp option maxseg size > 1452 counter tcp option maxseg size set 1452 comment "ingress v4"
+}
