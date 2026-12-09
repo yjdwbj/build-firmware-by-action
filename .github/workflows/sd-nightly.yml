@@ -1,0 +1,306 @@
+# stable-diffusion.cpp nightly build
+#   - linux-cuda : Debian 13 + RTX 3060 (sm_86) + Ryzen 7 3700X (Zen 2, AVX2, no AVX-512)
+#   - macos-metal: MacBook Pro M5 Pro (arm64 only)
+#
+# Lives next to llama-nightly.yml in the same repo. Releases are tagged
+# "sd-nightly-<short>" and are NOT marked "latest", so `gh release view`
+# (used for the llama.cpp nightlies) keeps pointing at llama.cpp.
+
+name: stable-diffusion.cpp nightly
+
+on:
+  schedule:
+    - cron: '47 18 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Recompile even if there are no new commits upstream'
+        type: boolean
+        default: false
+      ref:
+        description: 'target branch / tag / commit'
+        default: 'master'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sd-nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SD_GIT: "https://github.com/leejet/stable-diffusion.cpp"
+  UPSTREAM: leejet/stable-diffusion.cpp
+  KEEP_RELEASES: 5
+  # Must match the CUDA container tag below and the libcublas installed on the Debian host
+  CUDA_VER: "13.4"
+  NODE_VER: "24"
+  PNPM_VER: "10.15.1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha:     ${{ steps.up.outputs.sha }}
+      short:   ${{ steps.up.outputs.short }}
+      changed: ${{ steps.up.outputs.changed }}
+    steps:
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'master' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          SHA=$(git ls-remote "${SD_GIT}" "$REF" | head -n1 | cut -f1)
+          [ -z "$SHA" ] && SHA="$REF"
+          SHORT=${SHA:0:9}
+          echo "sha=$SHA"     >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          # Skip only when the release already has BOTH platform packages
+          N=$(gh release view "sd-nightly-$SHORT" -R "$GITHUB_REPOSITORY" --json assets \
+                --jq '[.assets[].name | select(test("^sd-(linux-cuda|macos-metal).*\\.tar\\.gz$"))] | length' 2>/dev/null || echo 0)
+          if [ "$FORCE" != "true" ] && [ "${N:-0}" -ge 2 ]; then
+            echo "sd-nightly-$SHORT already has $N packages, skip"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true"  >> "$GITHUB_OUTPUT"
+          fi
+
+  linux-cuda:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    # Ubuntu 24.04 glibc (2.39) < Debian 13 (2.41): binaries run on Debian 13.
+    # Keep this tag in sync with env.CUDA_VER (env is not usable in `container:`).
+    container: nvidia/cuda:13.4.1-devel-ubuntu24.04
+    timeout-minutes: 300
+    env:
+      CCACHE_DIR: /root/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential cmake ninja-build ccache python3 curl xz-utils file
+
+      - name: "Checkout upstream (submodules - ggml, web UI, libwebp/libwebm, CUTLASS)"
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory '*'
+
+      # sd-server embeds the web UI at build time -> needs Node + pnpm
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VER }}
+      - uses: pnpm/action-setup@v5
+        with:
+          version: ${{ env.PNPM_VER }}
+
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: /root/.ccache
+          key: sd-ccache-cuda-sm86-${{ needs.check.outputs.sha }}
+          restore-keys: sd-ccache-cuda-sm86-
+
+      - name: Configure
+        # GGML_NATIVE=OFF : never tune for the runner CPU (may have AVX-512 -> "Illegal instruction"
+        #                   on the 3700X). OFF keeps AVX2/FMA/F16C, i.e. everything Zen 2 has.
+        # 86-real         : RTX 3060 only -> much faster build, smaller binary.
+        # Static build    : sd-cli / sd-server are self-contained; only the host's CUDA runtime,
+        #                   cuBLAS (libcublas-13-x) and driver (libcuda.so.1) are needed.
+        # CUTLASS (submodule) is kept: INT8 GEMM + CuTe attention kernels for CUDA.
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+            -DGGML_NATIVE=OFF \
+            -DSD_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real \
+            -DSD_OPENSSL=ON \
+            -DSD_BUILD_BORINGSSL=ON \
+            2>&1 | tee configure.log
+
+      - name: Build
+        run: |
+          cmake --build build -j "$(nproc)" 2>&1 | tee build.log
+          ccache -s
+          test -f examples/server/frontend/dist/gen_index_html.h \
+            || { echo "::error::Web UI not embedded in sd-server"; exit 1; }
+
+      - name: Check binaries
+        run: |
+          ls -lh build/bin
+          for exe in build/bin/sd-cli build/bin/sd-server; do
+            test -x "$exe" || { echo "::error::$exe missing"; exit 1; }
+            # must not depend on OpenSSL from the build container
+            if ldd "$exe" 2>/dev/null | grep -Eq 'lib(ssl|crypto)\.so'; then
+              echo "::error::$exe links to shared OpenSSL"; exit 1
+            fi
+            echo "== $exe"; ldd "$exe" | grep -Ei 'cuda|cublas|not found' || true
+          done
+
+      - name: "Pack (CUDA runtime / cuBLAS NOT bundled; use the host's libcublas-${{ env.CUDA_VER }})"
+        run: |
+          mkdir -p dist
+          cp build/bin/sd-cli build/bin/sd-server dist/
+          cp LICENSE dist/stable-diffusion.cpp.txt
+          cp ggml/LICENSE dist/ggml.txt
+          [ -f build/boringssl.txt ] && cp build/boringssl.txt dist/ || true
+          echo "${{ needs.check.outputs.sha }}" > dist/COMMIT
+          echo "$CUDA_VER" > dist/CUDA_VERSION
+          tar -czf sd-linux-cuda${CUDA_VER}-sm86-${{ needs.check.outputs.short }}.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sd-linux-cuda
+          path: sd-linux-cuda*-sm86-*.tar.gz
+          retention-days: 3
+
+  macos-metal:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    # macOS 26 SDK: Metal 4 / M5 support
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/../ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout upstream (with submodules)
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VER }}
+      - uses: pnpm/action-setup@v5
+        with:
+          version: ${{ env.PNPM_VER }}
+
+      - name: Install build tools
+        run: brew install ninja ccache || true
+
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../ccache
+          key: sd-ccache-metal-${{ needs.check.outputs.sha }}
+          restore-keys: sd-ccache-metal-
+
+      - name: Configure
+        # arm64 only (no universal binary); static build; BoringSSL so nothing from Homebrew is needed.
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DGGML_NATIVE=OFF \
+            -DSD_METAL=ON \
+            -DSD_OPENSSL=ON \
+            -DSD_BUILD_BORINGSSL=ON
+
+      - name: Build
+        run: |
+          cmake --build build -j "$(sysctl -n hw.ncpu)" 2>&1 | tee build.log
+          test -f examples/server/frontend/dist/gen_index_html.h \
+            || { echo "::error::Web UI not embedded in sd-server"; exit 1; }
+
+      - name: Check external dependencies
+        run: |
+          ls -lh build/bin
+          if otool -L build/bin/sd-cli build/bin/sd-server | grep -E "/opt/homebrew|/usr/local/(opt|Cellar)|lib(ssl|crypto)"; then
+            echo "::error::Binaries depend on Homebrew/OpenSSL libraries"; exit 1
+          fi
+          build/bin/sd-cli --help >/dev/null 2>&1 || build/bin/sd-cli -h >/dev/null 2>&1 || true
+
+      - name: Ad-hoc sign all Mach-O files
+        run: |
+          set -euo pipefail
+          for f in build/bin/*; do
+            [ -f "$f" ] || continue
+            if file -b "$f" | grep -q '^Mach-O'; then
+              codesign --force --sign - --timestamp=none "$f"
+              codesign --verify --strict "$f"
+            fi
+          done
+          codesign -dv build/bin/sd-server 2>&1 | grep -E 'Signature|Identifier'
+
+      - name: Pack
+        run: |
+          mkdir -p dist
+          cp build/bin/sd-cli build/bin/sd-server dist/
+          cp LICENSE dist/stable-diffusion.cpp.txt
+          cp ggml/LICENSE dist/ggml.txt
+          [ -f build/boringssl.txt ] && cp build/boringssl.txt dist/ || true
+          echo "${{ needs.check.outputs.sha }}" > dist/COMMIT
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata \
+            -czf sd-macos-metal-arm64-${{ needs.check.outputs.short }}.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sd-macos-metal
+          path: sd-macos-metal-arm64-*.tar.gz
+          retention-days: 3
+
+  publish:
+    needs: [check, linux-cuda, macos-metal]
+    # Publish as soon as at least one platform built successfully
+    if: always() && needs.check.outputs.changed == 'true' && (needs.linux-cuda.result == 'success' || needs.macos-metal.result == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: sd-*
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA:   ${{ needs.check.outputs.sha }}
+          SHORT: ${{ needs.check.outputs.short }}
+        run: |
+          ls -lh dist
+          TAG="sd-nightly-$SHORT"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz \
+              -R "$GITHUB_REPOSITORY" \
+              --title "stable-diffusion.cpp nightly $SHORT" \
+              --notes "Upstream: https://github.com/$UPSTREAM/commit/$SHA" \
+              --latest=false
+          fi
+
+      - name: Prune old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq 'map(select(.tagName | startswith("sd-nightly-"))) | sort_by(.createdAt) | reverse | .['"$KEEP_RELEASES"':][] | .tagName' \
+          | while read -r tag; do
+              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            done
